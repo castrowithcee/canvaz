@@ -73,7 +73,9 @@ jobs:
           BASE: ${{ github.event.pull_request.base.sha }}
         run: |
           set -euo pipefail
-          mapfile -t files < <(git diff --name-only --diff-filter=AMR "$BASE"...HEAD -- 'tests/**/*.test.ts' | head -n 20)
+          # Collected first, so a failing git diff stops the step instead of ending it green.
+          changed=$(git -c core.quotePath=false diff --name-only --diff-filter=AMR "$BASE"...HEAD -- 'tests/**/*.test.ts')
+          mapfile -t files < <(printf '%s\n' "$changed" | sed '/^$/d' | head -n 20)
           if [ "${#files[@]}" -eq 0 ]; then
             echo "no new or changed tests"
             exit 0
