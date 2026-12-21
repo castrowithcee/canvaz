@@ -1,14 +1,14 @@
-# Laufzeitimage der Instanz.
+# Runtime image of an instance.
 #
-# Zwei Stufen: die erste baut mit den vollstaendigen Abhaengigkeiten SPA und Serverdateien, die zweite
-# enthaelt nur noch die Laufzeit. Damit liegen weder Quelltext noch Werkzeugkette im ausgelieferten Image.
+# The build stage builds SPA and server with all dependencies, the runtime stage holds only the runtime, so
+# neither sources nor toolchain ship in the image.
 #
-# Der Anwendungsserver migriert nicht von selbst. Migrationen laufen als eigener Aufruf desselben Images
-# (`node dist/persistence/migrate-cli.js`), damit ein Neustart nie unbeabsichtigt das Schema aendert.
+# The server never migrates on its own. Migrations run as a separate call of the same image
+# (`node dist/persistence/migrate-cli.js`), so a restart never changes the schema by accident.
 
 FROM node:22-alpine AS build
 WORKDIR /app
-# Erst das Manifest: die Abhaengigkeitsschicht bleibt im Cache, solange sich nur Quelltext aendert.
+# Manifest first: the dependency layer stays cached while only sources change.
 COPY package.json package-lock.json ./
 RUN npm ci
 COPY . .
@@ -18,21 +18,22 @@ FROM node:22-alpine AS runtime
 ENV NODE_ENV=production
 WORKDIR /app
 COPY package.json package-lock.json ./
-# Ohne Entwicklungsabhaengigkeiten: das Image fuehrt gebautes JavaScript aus, kein TypeScript.
-# qatlas-dev: die Bibliotheken der SPA (Excalidraw, React) stehen als Laufzeitabhaengigkeiten im Manifest
-# und liegen deshalb auch im Laufzeitimage, obwohl sie dort nur im gebauten Bundle gebraucht werden - rund
-# 240 MB, die der Serverprozess nie laedt. Sie herauszunehmen heisst, sie im Manifest zu verschieben; das
-# ist eine Aenderung am Abhaengigkeitsvertrag des Pakets und gehoert in einen eigenen Schritt, sobald
-# Imagegroesse oder ein Scan-Befund es verlangen.
-RUN npm ci --omit=dev && npm cache clean --force
+# The SPA libraries (Excalidraw, React) are runtime dependencies in the manifest and so ship here as well,
+# about 240 MB the server never loads. Moving them changes the dependency contract of the package.
+# npm and corepack are removed after the install: the runtime never calls them, and their bundled
+# dependencies would carry vulnerabilities into the image.
+RUN apk upgrade --no-cache \
+    && npm ci --omit=dev && npm cache clean --force \
+    && rm -rf /usr/local/lib/node_modules/npm /usr/local/lib/node_modules/corepack \
+        /usr/local/bin/npm /usr/local/bin/npx /usr/local/bin/corepack
 COPY --from=build /app/dist ./dist
-# Einhaengepunkt des Assetvolumes im Modus `filesystem`. Ein benanntes Volume uebernimmt beim Anlegen die
-# Rechte dieses Verzeichnisses - ohne das koennte der unprivilegierte Nutzer dort nicht schreiben.
+# Mount point of the asset volume in mode `filesystem`. A named volume takes over the ownership of this
+# directory when it is created, otherwise the unprivileged user could not write there.
 RUN mkdir -p /var/lib/canvaz/assets && chown node:node /var/lib/canvaz/assets
 USER node
 EXPOSE 3000
-# Lebendigkeit, nicht Bereitschaft: ob diese Instanz Verkehr bekommt, entscheidet der Reverse Proxy an
-# `/api/ready`. Ein fehlender Assetspeicher soll den Prozess nicht als tot ausweisen.
+# Liveness, not readiness: the reverse proxy decides at `/api/ready` whether this instance gets traffic. A
+# missing asset store must not mark the process as dead.
 HEALTHCHECK --interval=15s --timeout=5s --start-period=20s --retries=3 \
     CMD wget --quiet --spider http://127.0.0.1:3000/api/health || exit 1
 CMD ["node", "dist/server/main.js"]
