@@ -1,0 +1,85 @@
+# Fast checks and integration tests of every pull request. The job name "checks" is the required check of the main ruleset.
+name: PR checks
+
+on:
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pr-checks-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  checks:
+    name: checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    services:
+      postgres:
+        image: postgres:18-alpine
+        env:
+          POSTGRES_USER: canvaz
+          POSTGRES_PASSWORD: canvaz
+          POSTGRES_DB: canvaz_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready --username=canvaz --dbname=canvaz_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    env:
+      CANVAZ_TEST_DATABASE_URL: postgres://canvaz:canvaz@127.0.0.1:5432/canvaz_test
+      CANVAZ_TEST_S3_ENDPOINT: http://127.0.0.1:59000
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0 # the repeat step compares with the base
+
+      - name: Validate repository baseline
+        run: |
+          test -f .github/dependabot.yml
+          test -f SECURITY.md
+          test -f package-lock.json
+
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: 24.x
+
+      - name: Fast checks
+        run: |
+          npm ci
+          npm audit --audit-level=high
+          npm run lint
+          npm run typecheck
+          npm run test:unit
+          npm run build
+
+      # The SeaweedFS image needs its own command, which a services entry cannot set.
+      - name: Start SeaweedFS
+        run: docker/ci-start-seaweedfs.sh
+
+      - name: Integration tests
+        run: npm run test:integration
+
+      # Runs only test files this pull request adds or changes, five times each, so an unstable new test fails
+      # before the merge.
+      - name: Repeat new and changed tests
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          mapfile -t files < <(git diff --name-only --diff-filter=AMR "$BASE"...HEAD -- 'tests/**/*.test.ts' | head -n 20)
+          if [ "${#files[@]}" -eq 0 ]; then
+            echo "no new or changed tests"
+            exit 0
+          fi
+          printf '%s\n' "${files[@]}"
+          for run in 1 2 3 4 5; do
+            echo "run $run of 5"
+            npx vitest run "${files[@]}"
+          done
