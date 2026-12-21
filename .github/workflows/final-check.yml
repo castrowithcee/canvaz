@@ -1,0 +1,141 @@
+# Final check of main. The check "final-check" is the evidence release.yml reads.
+# Started on demand: at the end of every run and before every release. Add another trigger only if the project
+# asks for it, such as push to main. A commit that already has a green final check is not checked again.
+name: Final check
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# A newer push replaces a waiting run, a running one is never cancelled. A skipped commit gets no
+# evidence and so can never be tagged.
+concurrency:
+  group: final-check
+  cancel-in-progress: false
+
+jobs:
+  needed:
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+    outputs:
+      run: ${{ steps.green.outputs.run }}
+    steps:
+      # A green check on a branch would count as evidence once that branch is merged.
+      - name: Refuse any branch but main
+        if: github.ref != 'refs/heads/main'
+        run: |
+          echo "::error::the final check runs on main only, not on $GITHUB_REF"
+          exit 1
+
+      - name: Skip a commit that already has a green final check
+        id: green
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          green=$(gh run list --workflow final-check.yml --commit "$SHA" --status success --limit 1 \
+            --json databaseId --jq 'length')
+          if [ "$green" = 0 ]; then echo run=true >>"$GITHUB_OUTPUT"; else echo run=false >>"$GITHUB_OUTPUT"; fi
+
+  part:
+    name: part (${{ matrix.part }})
+    needs: needed
+    if: needs.needed.outputs.run == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [all]
+    services:
+      postgres:
+        image: postgres:18-alpine
+        env:
+          POSTGRES_USER: canvaz
+          POSTGRES_PASSWORD: canvaz
+          POSTGRES_DB: canvaz_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready --username=canvaz --dbname=canvaz_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    env:
+      CANVAZ_TEST_DATABASE_URL: postgres://canvaz:canvaz@127.0.0.1:5432/canvaz_test
+      CANVAZ_TEST_S3_ENDPOINT: http://127.0.0.1:59000
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: 24.x
+
+      - name: Start SeaweedFS
+        run: docker/ci-start-seaweedfs.sh
+
+      - name: Full check
+        run: |
+          npm ci
+          npm audit --audit-level=high
+          npm run lint
+          npm run typecheck
+          npm test
+          npm run build
+
+  final-check:
+    name: final-check
+    needs: [needed, part]
+    # Always ends green or red: a skipped check would hide an earlier green one from release.yml.
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: All parts green
+        env:
+          NEEDED: ${{ needs.needed.result }}
+          RUN: ${{ needs.needed.outputs.run }}
+          RESULT: ${{ needs.part.result }}
+        run: |
+          if [ "$NEEDED" = success ] && [ "$RUN" = false ]; then
+            echo "this commit already has a green final check"
+            exit 0
+          fi
+          if [ "$RESULT" != success ]; then
+            echo "::error::full check result: $RESULT"
+            exit 1
+          fi
+
+  report:
+    needs: final-check
+    if: failure() && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      issues: write
+    steps:
+      - name: Open an issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          last=$(gh run list --workflow final-check.yml --branch main --status success --limit 1 \
+            --json headSha --jq '.[0].headSha // ""')
+          if [ -n "$last" ]; then
+            commits=$(gh api "repos/$GH_REPO/compare/$last...$SHA" \
+              --jq '.commits[] | "- " + .sha[0:12] + " " + (.commit.message | split("\n")[0])')
+          else
+            commits="- no green final check on main yet"
+          fi
+          body=$(printf 'The final check of main failed at %s.\n\nRun: %s\n\nCommits since the last green final check:\n\n%s\n\nRead the log of the failed parts and fix the cause in a pull request, then run the final check again.\n' \
+            "$SHA" "$RUN_URL" "$commits")
+          gh issue create --title "Final check failed on main at ${SHA:0:12}" --body "$body"
