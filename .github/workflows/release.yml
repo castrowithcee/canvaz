@@ -103,26 +103,9 @@ jobs:
           echo "prerelease=$prerelease" >> "$GITHUB_OUTPUT"
           echo "$VERSION goes on $COMMIT"
 
-  tag:
-    needs: verify
-    if: ${{ !inputs.dry_run }}
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    steps:
-      - name: Create the tag
-        env:
-          GH_TOKEN: ${{ github.token }}
-          REPO: ${{ github.repository }}
-          VERSION: ${{ inputs.version }}
-          COMMIT: ${{ needs.verify.outputs.commit }}
-        # Fails when the tag appeared in the meantime, so a tag is never moved.
-        run: gh api "repos/$REPO/git/refs" -f ref="refs/tags/$VERSION" -f sha="$COMMIT" >/dev/null
-
+  # Builds and scans before the tag, so a finding never leaves a version number without an image.
   publish:
-    needs: [verify, tag]
-    # The tag job is skipped in a dry run, which would skip this job as well without the explicit condition.
-    if: ${{ !cancelled() && needs.verify.result == 'success' && (inputs.dry_run || needs.tag.result == 'success') }}
+    needs: verify
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -142,6 +125,16 @@ jobs:
         env:
           VERSION: ${{ inputs.version }}
         run: docker/ci-scan-image.sh "canvaz:$VERSION"
+
+      - name: Create the tag
+        if: ${{ !inputs.dry_run }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          VERSION: ${{ inputs.version }}
+          COMMIT: ${{ needs.verify.outputs.commit }}
+        # Fails when the tag appeared in the meantime, so a tag is never moved.
+        run: gh api "repos/$REPO/git/refs" -f ref="refs/tags/$VERSION" -f sha="$COMMIT" >/dev/null
 
       - name: Push image
         if: ${{ !inputs.dry_run }}
